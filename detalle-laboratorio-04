@@ -1,0 +1,148 @@
+# Detalle Técnico del Laboratorio 04: Human-in-the-Loop (HITL)
+
+Este documento describe de forma exhaustiva el funcionamiento de cada nodo y la evolución del estado en el grafo de asistencia de correo con intervención humana. Está diseñado para servir como guía de referencia mientras se lee el código del notebook `04-hitl.ipynb`.
+
+---
+
+## Estructuras de Datos (Schemas)
+
+Antes de analizar los nodos, es fundamental entender los objetos que viajan por el grafo.
+
+### 1. State (El Estado Global)
+El `State` hereda de `MessagesState`, lo que significa que ya incluye una lista de mensajes (`messages`).
+```python
+class State(MessagesState):
+    email_input: dict              # El correo original (ID, de, para, asunto, cuerpo)
+    classification_decision: str   # 'ignore', 'respond', o 'notify'
+    # messages: list[AnyMessage]   # Heredado de MessagesState, crece con cada interacción
+```
+
+### 2. RouterSchema (Salida Estructurada del Triage)
+El LLM de triaje debe responder siguiendo este esquema:
+```python
+class RouterSchema(BaseModel):
+    reasoning: str  # Razonamiento paso a paso
+    classification: Literal["ignore", "respond", "notify"]
+```
+
+### 3. InterruptRequest (Estructura para Agent Inbox)
+Cuando el grafo se pausa, envía un diccionario al frontend (Agent Inbox) con esta forma:
+```python
+request = {
+    "action_request": {
+        "action": str, # Título de la acción (ej. "write_email")
+        "args": dict   # Argumentos originales propuestos por el agente
+    },
+    "config": {
+        "allow_ignore": bool,
+        "allow_respond": bool,
+        "allow_edit": bool,
+        "allow_accept": bool
+    },
+    "description": str # Contenido en Markdown para mostrar al usuario (el email + detalles)
+}
+```
+
+---
+
+## Parte 1: Entrada, Triage y Primera Interrupción (Nodos 1 al 5)
+
+### 1. __start__ (El Origen)
+- **Qué pasa en el código:** Se inicia la ejecución mediante `graph.stream({"email_input": email_data}, config=...)`.
+- **Estado (State):** Se inicializa el objeto `State`. La llave `email_input` se llena con los datos del correo. La lista `messages` comienza vacía.
+
+### 2. triage_router (El Enrutador de Decisiones)
+- **Función:** Analiza el correo y decide el destino inicial.
+- **Lógica:**
+    1. Extrae los datos de `state["email_input"]`.
+    2. Invoca al LLM (`llm_router`) con el `triage_system_prompt` y el contenido del correo.
+    3. El LLM clasifica el correo en una de tres categorías.
+- **Evolución del State:**
+    - **Si decide `ignore`:** Actualiza `classification_decision` a "ignore" y finaliza el flujo (`goto = END`).
+    - **Si decide `respond`:** Actualiza `classification_decision` a "respond" e inyecta el primer mensaje en la lista `messages`: *"Respond to the email: [email_markdown]"*. El flujo se dirige a `response_agent`.
+    - **Si decide `notify`:** Actualiza `classification_decision` a "notify" y dirige el flujo al nodo de pausa: `triage_interrupt_handler`.
+
+### 3. triage_interrupt_handler (La Trampa / Pausa de Triaje)
+- **Función:** Es el primer punto de control humano. Pausa el flujo si el sistema cree que solo debe notificar al usuario.
+- **Lógica Clave:**
+    1. Prepara un objeto `request` con el contenido del email en Markdown.
+    2. Configura los botones: permite `ignore` y `respond` (como feedback), pero no `edit` ni `accept` ya que aquí no hay herramientas en juego todavía.
+    3. Ejecuta `response = interrupt([request])[0]`. En este punto, **el hilo se congela** y se guarda en el checkpointer. La ejecución de la función de Python se detiene exactamente aquí.
+
+### 4. Intervención Humana (Triage)
+- **Qué pasa:** El usuario abre la interfaz de **Agent Inbox**. Ve el correo y el título "Email Assistant: notify". El usuario toma una decisión física (clic).
+
+### 5. Reanudación (El Retorno de la UI)
+- **Lógica (Nodos 5a y 5b en el diagrama):**
+    - Cuando el usuario responde, el grafo se "descongela" y la variable `response` recibe el valor enviado desde la UI.
+    - **Camino 5a (ignore):** Si el usuario eligió ignorar, el código establece `goto = END`.
+    - **Camino 5b (response):** Si el usuario escribió algo (feedback), el código crea un nuevo mensaje: *"User wants to reply... Feedback: [texto_usuario]"* y lo añade a `messages`. Establece `goto = "response_agent"`.
+- **Resultado:** Se retorna un objeto `Command(goto=goto, update={"messages": messages})`.
+
+---
+
+## Parte 2: El Cerebro del Agente y el Enrutamiento Interno (Nodos 6, 7, 8 y 15)
+
+### 6. Inicia Sub-Graph: response_agent (El Traspaso)
+- **Qué pasa:** El sub-grafo toma el control. Hereda todo el `State` acumulado (correo original + decisión + historial de mensajes con feedback si hubo).
+
+### 7. llm_call (El Cerebro Evaluando)
+- **Función:** El LLM decide qué herramientas usar basándose en el historial.
+- **Lógica:**
+    1. Se invoca a `llm_with_tools` (configurado con herramientas como `write_email`, `schedule_meeting`, etc.).
+    2. Se le pasa el sistema de prompts del agente (`agent_system_prompt_hitl`) que contiene las instrucciones de comportamiento y preferencias del usuario.
+    3. El LLM devuelve un `AIMessage` que contiene una lista de `tool_calls` (intenciones de usar herramientas).
+- **Estado:** LangGraph añade automáticamente este `AIMessage` al historial de `messages`.
+
+### 8. should_continue? (El Policía de Tránsito)
+- **Tipo:** Borde Condicional (Conditional Edge).
+- **Lógica:** Lee el último mensaje en `state["messages"]`.
+    - **Si llamó a la herramienta `Done`:** Significa que el agente terminó su tarea. Dirige a `END` (Nodo 15).
+    - **Si hay cualquier otra herramienta:** Dirige a `interrupt_handler` (Nodo 9) para evaluar la seguridad de la ejecución.
+
+---
+
+## Parte 3: El Gestor de Interrupciones y la Mutación de Herramientas (Nodos 9 al 14)
+
+### 9 y 10. interrupt_handler y ¿Es Tool HITL?
+- **Función:** Este es el nodo más complejo. Itera sobre cada herramienta que el LLM quiere usar y decide si pausar o no.
+- **Lógica:**
+    1. Define `hitl_tools = ["write_email", "schedule_meeting", "Question"]`.
+    2. Inicia una lista vacía `result = []` para acumular los resultados.
+
+### 11. Ejecución Directa (No es HITL)
+- **Qué pasa:** Si la herramienta es, por ejemplo, `check_calendar_availability` (solo lectura), se ejecuta inmediatamente usando `tool.invoke()`.
+- **Resultado:** Se añade un `ToolMessage` a la lista `result` con el resultado de la consulta.
+
+### 12. Intervención Humana de Herramientas (La Segunda Pausa)
+- **Qué pasa:** Si la herramienta está en la lista "peligrosa" (HITL):
+    1. Prepara el `request` para Agent Inbox, configurando permisos específicos (ej. `Question` no permite editar, pero `write_email` sí).
+    2. Incluye el draft (borrador) generado por el agente en la descripción.
+    3. Ejecuta `response = interrupt([request])[0]`. El grafo se vuelve a congelar esperando aprobación humana.
+
+### 13. Procesamiento de la Respuesta (El Corazón del HITL)
+Una vez que el usuario responde en la UI, el código evalúa `response["type"]`:
+
+- **13a. Camino `accept` o `edit`:**
+    - **Accept:** Se ejecuta `tool.invoke()` con los argumentos originales del LLM. Se guarda el resultado en un `ToolMessage`.
+    - **Edit:** ¡Aquí ocurre la magia! El código crea una copia del mensaje de la IA (`ai_message.model_copy`), reemplaza los `tool_calls` originales por unos nuevos que contienen los argumentos editados por el usuario. Luego ejecuta la herramienta con esos argumentos editados. Se añade el mensaje de la IA modificado y el resultado de la herramienta a `result`.
+- **13b. Camino `ignore`:**
+    - No se ejecuta la herramienta.
+    - Se añade un mensaje técnico al historial: *"User ignored this... end the workflow."*.
+    - Se marca `goto = END`.
+- **13c. Camino `response` (Feedback):**
+    - No se ejecuta la herramienta.
+    - Se añade un mensaje con el feedback del usuario: *"User gave feedback: [texto]"*.
+    - La brújula se mantiene en `goto = "llm_call"` para que el LLM lea el feedback y genere una mejor propuesta en el siguiente turno.
+
+### 14. Actualiza messages y Cierra el Ciclo
+- **Qué pasa:** Al terminar el ciclo de herramientas, el nodo retorna `Command(goto=goto, update={"messages": result})`.
+- **Impacto:** Los nuevos mensajes (resultados de herramientas o feedback) se inyectan en el estado global. Si el destino es `llm_call`, el agente vuelve a procesar todo el historial actualizado.
+
+### 15 y 16. __end__
+- El flujo termina, devolviendo el control al usuario o al sistema de persistencia.
+
+---
+
+## Resumen de la Lógica de "Modificación Inmutable"
+En el nodo 13a (Edit), el código realiza una "cirugía" en el historial. En lugar de simplemente ejecutar la herramienta con otros datos, modifica el mensaje previo del asistente para que parezca que el asistente "pensó" lo que el usuario editó. Esto es vital para que, en el siguiente turno, el LLM vea una historia coherente y no se confunda con discrepancias entre lo que él propuso y lo que realmente se ejecutó.

@@ -40,8 +40,8 @@ def format_gmail_markdown(subject, author, to, email_thread, email_id=None):
     
     # Check if email_thread is HTML content and convert to text if needed
     if email_thread and (email_thread.strip().startswith("<!DOCTYPE") or 
-                          email_thread.strip().startswith("<html") or
-                          "<body" in email_thread):
+                            email_thread.strip().startswith("<html") or
+                            "<body" in email_thread):
         # Convert HTML to markdown text
         h = html2text.HTML2Text()
         h.ignore_links = False
